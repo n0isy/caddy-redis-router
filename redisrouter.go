@@ -36,8 +36,11 @@ package redisrouter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"runtime"
 	"strconv"
 	"time"
 
@@ -45,7 +48,7 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
-	"github.com/redis/go-redis/v9"
+	"github.com/gomodule/redigo/redis"
 	"go.uber.org/zap"
 )
 
@@ -77,7 +80,7 @@ type RedisRouter struct {
 	// Timeout bounds each Redis lookup. Default 2s.
 	Timeout caddy.Duration `json:"timeout,omitempty"`
 
-	client  *redis.Client
+	client  *redis.Pool
 	logger  *zap.Logger
 	metrics *routerMetrics
 }
@@ -121,15 +124,12 @@ func (m *RedisRouter) Provision(ctx caddy.Context) error {
 		m.Timeout = caddy.Duration(2 * time.Second)
 	}
 
-	m.client = redis.NewClient(&redis.Options{
-		Addr:     repl.ReplaceAll(m.Address, ""),
-		Password: repl.ReplaceAll(m.Password, ""),
-		DB:       m.DB,
-	})
+	m.client = routePool(repl.ReplaceAll(m.Address, ""), repl.ReplaceAll(m.Password, ""), m.DB, time.Duration(m.Timeout))
 
 	pingCtx, cancel := context.WithTimeout(ctx, time.Duration(m.Timeout))
 	defer cancel()
-	if err := m.client.Ping(pingCtx).Err(); err != nil {
+	if _, err := m.command(pingCtx, "PING"); err != nil {
+		_ = m.client.Close()
 		return fmt.Errorf("redis_router: cannot reach Redis at %s: %w", m.Address, err)
 	}
 
@@ -148,6 +148,28 @@ func (m *RedisRouter) Provision(ctx caddy.Context) error {
 	return nil
 }
 
+// Each active lookup owns one connection. An interrupted Redis read closes that
+// socket before the pool can give it to a different request.
+func routePool(address, password string, db int, timeout time.Duration) *redis.Pool {
+	size := 10 * runtime.GOMAXPROCS(0)
+	return &redis.Pool{
+		MaxIdle: size, MaxActive: size, Wait: true, IdleTimeout: 5 * time.Minute,
+		DialContext: func(ctx context.Context) (redis.Conn, error) {
+			return redis.DialContext(ctx, "tcp", address, redis.DialPassword(password),
+				redis.DialDatabase(db), redis.DialReadTimeout(timeout), redis.DialWriteTimeout(timeout))
+		},
+	}
+}
+
+func (m *RedisRouter) command(ctx context.Context, name string, args ...any) (any, error) {
+	conn, err := m.client.GetContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	return redis.DoContext(conn, ctx, name, args...)
+}
+
 // Cleanup closes the Redis client when the module is unloaded.
 func (m *RedisRouter) Cleanup() error {
 	if m.client != nil {
@@ -163,12 +185,19 @@ func (m *RedisRouter) ServeHTTP(w http.ResponseWriter, r *http.Request, next cad
 	key := m.KeyPrefix + repl.ReplaceAll(m.Key, "")
 
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(m.Timeout))
-	defer cancel()
 
 	finishLookup := m.metrics.begin()
-	raw, err := m.client.Get(ctx, key).Result()
+	raw, err := redis.Bytes(m.command(ctx, "GET", key))
+	lookupErr := ctx.Err()
+	cancel()
 	switch {
-	case err == redis.Nil:
+	case errors.Is(r.Context().Err(), context.Canceled):
+		finishLookup("client_cancelled")
+		return caddyhttp.Error(499, context.Canceled)
+	case errors.Is(lookupErr, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
+		finishLookup("lookup_timeout")
+		return caddyhttp.Error(http.StatusGatewayTimeout, fmt.Errorf("redis_router: lookup deadline for %q: %w", key, context.DeadlineExceeded))
+	case err == redis.ErrNil:
 		finishLookup("miss")
 		if m.OnMiss < 0 {
 			return next.ServeHTTP(w, r)
@@ -181,9 +210,9 @@ func (m *RedisRouter) ServeHTTP(w http.ResponseWriter, r *http.Request, next cad
 	}
 
 	var rt route
-	if jsonErr := json.Unmarshal([]byte(raw), &rt); jsonErr != nil {
+	if jsonErr := json.Unmarshal(raw, &rt); jsonErr != nil {
 		// Tolerate a bare "host:port" string value (no headers).
-		rt = route{Upstream: raw}
+		rt = route{Upstream: string(raw)}
 	}
 	if rt.Upstream == "" {
 		finishLookup("invalid_route")

@@ -44,7 +44,7 @@ func newRouterMetrics(registry prometheus.Registerer) (*routerMetrics, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, outcome := range []string{"hit", "miss", "redis_error", "invalid_route"} {
+	for _, outcome := range []string{"hit", "miss", "redis_error", "invalid_route", "client_cancelled", "lookup_timeout"} {
 		counts.WithLabelValues(outcome)
 		duration.WithLabelValues(outcome)
 	}

@@ -12,7 +12,6 @@ import (
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/redis/go-redis/v9"
 )
 
 func lookupCount(t *testing.T, reg *prometheus.Registry, outcome string) float64 {
@@ -40,9 +39,10 @@ func TestLookupMetricsAgainstRedis(t *testing.T) {
 	if addr == "" {
 		t.Skip("set TEST_REDIS_ADDRESS to an isolated Redis for middleware integration")
 	}
-	client := redis.NewClient(&redis.Options{Addr: addr, Protocol: 2, DisableIdentity: true})
+	client := routePool(addr, "", 0, time.Second)
 	defer client.Close()
-	if err := client.Ping(context.Background()).Err(); err != nil {
+	m := &RedisRouter{client: client}
+	if _, err := m.command(context.Background(), "PING"); err != nil {
 		t.Fatal(err)
 	}
 	reg := prometheus.NewRegistry()
@@ -58,7 +58,7 @@ func TestLookupMetricsAgainstRedis(t *testing.T) {
 		t.Fatal("reload did not reuse registry counter")
 	}
 	prefix := "router-test:" + time.Now().Format("150405.000000000") + ":"
-	m := &RedisRouter{client: client, metrics: metrics, KeyPrefix: prefix, Key: "{http.request.host}", Var: "upstream", OnMiss: 503, Timeout: caddy.Duration(time.Second)}
+	m = &RedisRouter{client: client, metrics: metrics, KeyPrefix: prefix, Key: "{http.request.host}", Var: "upstream", OnMiss: 503, Timeout: caddy.Duration(time.Second)}
 	cases := []struct {
 		name, value, outcome string
 		miss, cancel, pass   bool
@@ -69,18 +69,18 @@ func TestLookupMetricsAgainstRedis(t *testing.T) {
 		{name: "empty", value: `{"upstream":""}`, outcome: "invalid_route"},
 		{name: "missing", miss: true, outcome: "miss"},
 		{name: "passthrough", miss: true, pass: true, outcome: "miss"},
-		{name: "cancelled", cancel: true, outcome: "redis_error"},
+		{name: "cancelled", cancel: true, outcome: "client_cancelled"},
 		{name: "upstream-error", value: "127.0.0.1:5173", outcome: "hit", nextError: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			key := prefix + tc.name
 			if !tc.miss {
-				if err := client.Set(context.Background(), key, tc.value, time.Minute).Err(); err != nil {
+				if _, err := m.command(context.Background(), "SET", key, tc.value, "EX", 60); err != nil {
 					t.Fatal(err)
 				}
 			}
-			defer client.Del(context.Background(), key)
+			defer m.command(context.Background(), "DEL", key)
 			req := httptest.NewRequest(http.MethodGet, "http://"+tc.name+"/", nil)
 			repl := caddy.NewReplacer()
 			repl.Set("http.request.host", tc.name)
