@@ -67,7 +67,7 @@ All options are optional; the defaults above are applied. The shorthand
 
 On a key **miss** the handler returns `on_miss` (default `503`) so a
 `handle_errors` block can present a friendly page; set `on_miss passthrough` to
-fall through to the next handler instead. A Redis **error** returns `502`.
+fall through to the next handler instead. A Redis command or connection failure returns `502` (`redis_error`). An expired lookup deadline returns `504` (`lookup_timeout`). If the client disconnects during lookup, the router releases the connection, records `client_cancelled` and returns status 499 to Caddy for logging. A successful lookup passes the original request context to the upstream handler.
 
 ## Security note
 
